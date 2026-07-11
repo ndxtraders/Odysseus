@@ -27,11 +27,7 @@ from .interaction_tools import AskUserTool, UpdatePlanTool
 from .model_interaction_tools import ChatWithModelTool, AskTeacherTool, ListModelsTool
 from .bg_job_tools import ManageBgJobsTool
 from .session_tools import CreateSessionTool, ListSessionsTool, SendToSessionTool, ManageSessionTool
-from .admin_tools import (
-    ADMIN_TOOL_HANDLERS,
-    do_manage_endpoints, do_manage_mcp, do_manage_webhooks,
-    do_manage_tokens, do_manage_settings,
-)
+from .productivity_tools import PRODUCTIVITY_TOOL_HANDLERS, do_manage_notes, do_manage_calendar, do_resolve_contact, do_manage_contact
 
 TOOL_HANDLERS = {
     "bash": BashTool().execute,
@@ -63,6 +59,8 @@ TOOL_HANDLERS = {
 }
 # Config/integration admin tools (manage_endpoints/mcp/webhooks/tokens/settings).
 TOOL_HANDLERS.update(ADMIN_TOOL_HANDLERS)
+
+TOOL_HANDLERS.update(PRODUCTIVITY_TOOL_HANDLERS)
 
 # ---------------------------------------------------------------------------
 # Constants (re-exported for backward compatibility — single source of truth

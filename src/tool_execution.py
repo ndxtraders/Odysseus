@@ -21,6 +21,8 @@ from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
 
 
+from src.tool_security import is_public_blocked_tool, owner_is_admin_or_single_user
+from src.workflow_tools import WorkflowTools
 from src.tool_security import (
     BUILTIN_EMAIL_TOOLS,
     email_tool_policy_names,
@@ -30,6 +32,7 @@ from src.tool_security import (
 from src.tool_policy import ToolPolicy
 from src.constants import MAX_OUTPUT_CHARS, MAX_READ_CHARS, MAX_DIFF_LINES, DATA_DIR
 from src.tool_utils import _truncate, get_mcp_manager
+
 
 # Persistent working directory for agent subprocesses.
 # Resolves to <repo_root>/data, which is the bind-mounted volume in Docker
@@ -567,6 +570,26 @@ async def _document_tool_dispatch(
 # Dispatcher
 # ---------------------------------------------------------------------------
 
+async def _productivity_tool_dispatch(
+    tool: str,
+    content: str,
+    session_id: Optional[str] = None,
+    owner: Optional[str] = None,
+) -> Optional[Dict]:
+    from src.agent_tools import TOOL_HANDLERS
+
+    handler = TOOL_HANDLERS.get(tool)
+    if handler:
+        return await handler(content, owner)
+
+    return None
+
+# Dictionary Registry Mapping
+TOOL_HANDLERS = {
+    "ask_user": WorkflowTools.ask_user,
+    "update_plan": WorkflowTools.update_plan,
+}
+
 async def execute_tool_block(
     block: Any,
     session_id: Optional[str] = None,
@@ -613,6 +636,10 @@ async def _execute_tool_block_impl(
     """
     from src.tool_implementations import (
         do_search_chats, do_manage_tasks,
+        do_manage_skills, do_api_call, do_manage_endpoints,
+        do_manage_mcp, do_manage_webhooks, do_manage_tokens,
+        do_manage_settings, do_download_model, do_serve_model, 
+        do_list_served_models, do_stop_served_model, do_tail_serve_output,
         do_manage_skills, do_api_call, do_manage_notes,
         do_manage_calendar,
         do_download_model, do_serve_model, do_list_served_models, do_stop_served_model,
@@ -620,8 +647,7 @@ async def _execute_tool_block_impl(
         do_list_downloads, do_cancel_download, do_search_hf_models, do_list_cached_models,
         do_list_serve_presets, do_serve_preset, do_adopt_served_model,
         do_list_cookbook_servers,
-        do_edit_image, do_trigger_research, do_manage_research, do_resolve_contact,
-        do_manage_contact,
+        do_edit_image, do_trigger_research, do_manage_research,
         do_vault_search, do_vault_get, do_vault_unlock,
         do_app_api,
     )
@@ -711,6 +737,14 @@ async def _execute_tool_block_impl(
         logger.warning("Public tool policy blocked owner=%r tool=%s", owner, tool)
         return desc, result
 
+    # Get TOOL_HANDLER dictionary and call it here
+    handler = TOOL_HANDLERS.get(tool)
+    if handler:
+        return await handler(content)
+
+    # ===========================================================================
+    # 3. REMOVING _tool_ask_user & _tool_update_plan LOGIC FROM THE MAIN FUNCTION
+    # ===========================================================================
 
     # Background execution: a `bash` block whose first line is the `#!bg`
     # marker runs DETACHED — returns a job id immediately so the chat stream
@@ -785,6 +819,18 @@ async def _execute_tool_block_impl(
         desc = f"{tool}: {first_line}" if first_line else tool
         result = await _document_tool_dispatch(tool, content, session_id, owner) \
             or {"error": f"{tool}: execution failed", "exit_code": 1}
+    elif tool in ("manage_notes", "manage_calendar", "manage_contact", "resolve_contact"):
+        first_line = content.split(chr(10))[0].strip()[:60]
+        desc = f"{tool}: {first_line}" if first_line else tool
+        result = await _productivity_tool_dispatch(
+            tool,
+            content,
+            session_id,
+            owner,
+        ) or {
+            "error": f"{tool}: execution failed",
+            "exit_code": 1,
+        }
     elif tool in ("pipeline", "manage_memory", "ui_control"):
         from src.ai_interaction import dispatch_ai_tool
         desc, result = await dispatch_ai_tool(tool, content, session_id, owner=owner)
@@ -798,6 +844,21 @@ async def _execute_tool_block_impl(
         first_line = content.split("\n")[0].strip()[:60]
         desc = f"api_call: {first_line}"
         result = await do_api_call(content)
+    elif tool == "manage_endpoints":
+        desc = "manage_endpoints"
+        result = await do_manage_endpoints(content, owner=owner)
+    elif tool == "manage_mcp":
+        desc = "manage_mcp"
+        result = await do_manage_mcp(content, owner=owner)
+    elif tool == "manage_webhooks":
+        desc = "manage_webhooks"
+        result = await do_manage_webhooks(content, owner=owner)
+    elif tool == "manage_tokens":
+        desc = "manage_tokens"
+        result = await do_manage_tokens(content, owner=owner)
+    elif tool == "manage_settings":
+        desc = "manage_settings"
+        result = await do_manage_settings(content, owner=owner)
     elif tool in ("manage_endpoints", "manage_mcp", "manage_webhooks", "manage_tokens", "manage_settings"):
         # Registry-dispatched (agent_tools.admin_tools); owner threaded for ownership/admin checks.
         desc = tool
@@ -863,12 +924,6 @@ async def _execute_tool_block_impl(
     elif tool == "manage_research":
         desc = "manage_research"
         result = await do_manage_research(content, owner=owner)
-    elif tool == "resolve_contact":
-        desc = "resolve_contact"
-        result = await do_resolve_contact(content, owner=owner)
-    elif tool == "manage_contact":
-        desc = "manage_contact"
-        result = await do_manage_contact(content, owner=owner)
     elif tool == "vault_search":
         desc = "vault_search"
         result = await do_vault_search(content, owner=owner)
