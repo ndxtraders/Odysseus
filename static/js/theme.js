@@ -382,24 +382,81 @@ export function applyFontDensity(font, density) {
     _injectFontFace(f, _customFonts[f]);
     family = "'" + f + "', sans-serif";
   }
+  if (!family && f && f !== DEFAULT_FONT) {
+    // A system-installed font picked by family name (curated list or detected
+    // via queryLocalFonts). The OS provides the glyphs, so no @font-face is
+    // needed — just apply the family with a graceful fallback chain.
+    family = "'" + f.replace(/'/g, '') + "', system-ui, sans-serif";
+  }
   if (!family) family = FONT_MAP[DEFAULT_FONT];
   document.documentElement.style.setProperty('--font-family', family);
   document.documentElement.classList.remove('density-compact', 'density-spacious');
   if (d !== 'comfortable') document.documentElement.classList.add('density-' + d);
 }
 
+// Populate the Font dropdown with the fonts actually installed on this machine,
+// using the Local Font Access API (Chromium 103+, secure/localhost contexts).
+// Shows a permission prompt the first time. Returns the number of families
+// added, or -1 when the API is unavailable so the caller can inform the user.
+export async function detectSystemFonts(selectEl) {
+  if (!selectEl || typeof window.queryLocalFonts !== 'function') return -1;
+  const fonts = await window.queryLocalFonts();
+  const seen = new Set();
+  const families = [];
+  for (const f of fonts) {
+    const fam = f.family;
+    if (fam && !seen.has(fam)) { seen.add(fam); families.push(fam); }
+  }
+  families.sort((a, b) => a.localeCompare(b));
+  // Drop any previously detected list, then (re)build a dedicated group.
+  selectEl.querySelectorAll('option[data-detected-font]').forEach(o => o.remove());
+  const prevGroup = selectEl.querySelector('optgroup[data-detected-group]');
+  if (prevGroup) prevGroup.remove();
+  const group = document.createElement('optgroup');
+  group.label = (window.t ? window.t('Installed fonts') : 'Installed fonts');
+  group.dataset.detectedGroup = '1';
+  for (const fam of families) {
+    const opt = document.createElement('option');
+    opt.value = fam;
+    opt.textContent = fam;
+    opt.dataset.detectedFont = '1';
+    opt.style.fontFamily = "'" + fam.replace(/'/g, '') + "'";
+    group.appendChild(opt);
+  }
+  selectEl.appendChild(group);
+  return families.length;
+}
+
 // UI text-size scale (accessibility). Global and independent of the active
 // theme, so the chosen size persists across theme switches. Stored as a plain
-// percentage string ('100' | '110' | '125' | '150').
+// percentage string ('80' | '90' | '100' | '110' | '125' | '150' | '175' | '200').
 const UI_SCALE_KEY = 'odysseus-ui-scale';
 const DEFAULT_UI_SCALE = '100';
 
+// Turn a stored percentage into a clamped zoom factor. Any size in [0.8, 2] is
+// supported now — the CSS drives `zoom` from the `--ui-zoom` variable, and the
+// modal-height compensations divide by that same variable, so we no longer need
+// a hard-coded class per step.
+function _uiScaleFactor(scale) {
+  const pct = parseInt(scale, 10);
+  if (isNaN(pct)) return 1;
+  return Math.max(0.8, Math.min(2, pct / 100));
+}
+
 export function applyUiScale(scale) {
   const s = scale || DEFAULT_UI_SCALE;
-  // Only one non-default scale ('125'). Remove any legacy classes too so an
-  // older stored value can't leave a stale zoom applied.
-  document.documentElement.classList.remove('ui-scale-110', 'ui-scale-125', 'ui-scale-140');
-  if (s === '125') document.documentElement.classList.add('ui-scale-125');
+  const factor = _uiScaleFactor(s);
+  const root = document.documentElement;
+  // Drop legacy per-step classes so an older stored value can't leave a stale
+  // zoom applied alongside the variable-driven one.
+  root.classList.remove('ui-scale-110', 'ui-scale-125', 'ui-scale-140');
+  if (factor === 1) {
+    root.classList.remove('ui-scaled');
+    root.style.removeProperty('--ui-zoom');
+  } else {
+    root.style.setProperty('--ui-zoom', String(factor));
+    root.classList.add('ui-scaled');
+  }
 }
 
 const _BG_CLASSES = ['bg-pattern-dots',
@@ -647,7 +704,7 @@ export function initThemeUI() {
         <span style="background:${c.fg}"></span>
         <span style="background:${c.red}"></span>
       </div>
-      ${name === 'dark' ? 'original' : (name === 'gpt' ? 'GPT' : name)}
+      ${name === 'dark' ? window.t('original') : (name === 'gpt' ? 'GPT' : name)}
     </div>
   `).join('');
 
@@ -666,7 +723,7 @@ export function initThemeUI() {
           <span style="background:${c.red}"></span>
         </div>
         <span class="theme-swatch-name">${name}</span>
-        <button type="button" class="theme-delete-btn" data-delete="${name}" title="Delete theme"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+        <button type="button" class="theme-delete-btn" data-delete="${name}" title="${window.t('Delete theme')}"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
       </div>
     `).join('');
   } else if (userCard) {
@@ -746,7 +803,7 @@ export function initThemeUI() {
         e.stopPropagation();
         const name = btn.dataset.delete;
         if (uiModule && uiModule.styledConfirm) {
-          if (!await uiModule.styledConfirm(`Delete theme "${name}"?`, { confirmText: 'Delete', danger: true })) return;
+          if (!await uiModule.styledConfirm(window.t('Delete theme "{name}"?', { name }), { confirmText: window.t('Delete'), danger: true })) return;
         }
         deleteCustomTheme(name);
       });
@@ -894,10 +951,10 @@ export function initThemeUI() {
     const doSave = () => {
       saveError.style.display = 'none';
       const name = newNameInput.value.trim();
-      if (!name) { saveError.textContent = 'Enter a name.'; saveError.style.display = 'block'; return; }
+      if (!name) { saveError.textContent = window.t('Enter a name.'); saveError.style.display = 'block'; return; }
       const slug = name.toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '');
-      if (!slug) { saveError.textContent = 'Invalid name.'; saveError.style.display = 'block'; return; }
-      if (THEMES[slug]) { saveError.textContent = 'Cannot overwrite a built-in theme.'; saveError.style.display = 'block'; return; }
+      if (!slug) { saveError.textContent = window.t('Invalid name.'); saveError.style.display = 'block'; return; }
+      if (THEMES[slug]) { saveError.textContent = window.t('Cannot overwrite a built-in theme.'); saveError.style.display = 'block'; return; }
       const colors = {};
       const pickerIds2 = { bg: 'clr-bg', fg: 'clr-fg', panel: 'clr-panel', border: 'clr-border', red: 'clr-red' };
       Object.entries(pickerIds2).forEach(([k, pid]) => { colors[k] = document.getElementById(pid).value; });
@@ -911,14 +968,14 @@ export function initThemeUI() {
       if (hasAdv) colors.advanced = adv;
       const opts = _getOpts();
       const result = saveCustomTheme(slug, colors, opts);
-      if (result === 'limit') { saveError.textContent = 'Max ' + MAX_CUSTOM_THEMES + ' custom themes. Delete one first.'; saveError.style.display = 'block'; return; }
+      if (result === 'limit') { saveError.textContent = window.t('Max {n} custom themes. Delete one first.', { n: MAX_CUSTOM_THEMES }); saveError.style.display = 'block'; return; }
       save(slug, colors, opts);
       newNameInput.value = '';
-      _flashAutosaved('Theme saved');
-      uiModule.showToast?.('Theme saved');
+      _flashAutosaved(window.t('Theme saved'));
+      uiModule.showToast?.(window.t('Theme saved'));
       const prevHtml = newGoBtn.innerHTML;
       newGoBtn.disabled = true;
-      newGoBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span>Saved</span>';
+      newGoBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg><span>' + window.t('Saved') + '</span>';
       setTimeout(() => {
         newGoBtn.disabled = false;
         newGoBtn.innerHTML = prevHtml;
@@ -1139,6 +1196,31 @@ export function initThemeUI() {
         nf.value = _initFont;
       })
       .catch(e => console.warn('Custom fonts fetch failed:', e));
+
+    // "Detect installed fonts" — pulls the real system font list on demand.
+    const detectBtn = document.getElementById('theme-detect-fonts');
+    if (detectBtn) {
+      if (typeof window.queryLocalFonts !== 'function') {
+        // API unavailable (non-Chromium or insecure context): hide the button;
+        // the curated System group in the dropdown still works.
+        detectBtn.style.display = 'none';
+      } else {
+        detectBtn.addEventListener('click', async () => {
+          detectBtn.disabled = true;
+          try {
+            const n = await detectSystemFonts(nf);
+            if (n > 0) {
+              uiModule.showToast?.(window.t('Detected {n} installed fonts').replace('{n}', n));
+            }
+            nf.value = _initFont;
+          } catch (e) {
+            uiModule.showToast?.(window.t('Font detection was blocked'));
+          } finally {
+            detectBtn.disabled = false;
+          }
+        });
+      }
+    }
   }
   if (densitySelect) {
     const nd = densitySelect.cloneNode(true); densitySelect.parentNode.replaceChild(nd, densitySelect);
@@ -1290,8 +1372,8 @@ export function initThemeUI() {
       a.download = 'odysseus_' + (obj.name || 'theme') + '.json';
       a.click();
       URL.revokeObjectURL(url);
-      newExp.innerHTML = '&#x2713; Downloaded!';
-      setTimeout(() => { newExp.innerHTML = '&#x2913; Export'; }, 1500);
+      newExp.innerHTML = '&#x2713; ' + window.t('Downloaded!');
+      setTimeout(() => { newExp.innerHTML = '&#x2913; ' + window.t('Export'); }, 1500);
     });
   }
 
@@ -1313,15 +1395,15 @@ export function initThemeUI() {
       saveError.style.display = 'none';
       let parsed;
       try { parsed = JSON.parse(importAreaEl.value.trim()); }
-      catch { saveError.textContent = 'Invalid JSON.'; saveError.style.display = 'block'; return; }
+      catch { saveError.textContent = window.t('Invalid JSON.'); saveError.style.display = 'block'; return; }
       let colors = parsed.colors || parsed;
       const name = parsed.name || 'imported';
       const required = ['bg', 'fg', 'panel', 'border', 'red'];
       const missing = required.filter(k => !colors[k]);
-      if (missing.length) { saveError.textContent = 'Missing: ' + missing.join(', '); saveError.style.display = 'block'; return; }
+      if (missing.length) { saveError.textContent = window.t('Missing: {list}', { list: missing.join(', ') }); saveError.style.display = 'block'; return; }
       const hexRe = /^#[0-9a-fA-F]{6}$/;
       for (const k of required) {
-        if (!hexRe.test(colors[k])) { saveError.textContent = 'Bad hex for ' + k; saveError.style.display = 'block'; return; }
+        if (!hexRe.test(colors[k])) { saveError.textContent = window.t('Bad hex for {k}', { k }); saveError.style.display = 'block'; return; }
       }
       const colorData = { bg: colors.bg, fg: colors.fg, panel: colors.panel, border: colors.border, red: colors.red };
       if (colors.advanced && typeof colors.advanced === 'object') colorData.advanced = colors.advanced;
@@ -1332,7 +1414,7 @@ export function initThemeUI() {
       if (parsed.bgPattern) opts.bgPattern = parsed.bgPattern;
       if (parsed.bgEffectColor) opts.bgEffectColor = parsed.bgEffectColor;
       const result = saveCustomTheme(slug, colorData, opts);
-      if (result === 'limit') { saveError.textContent = 'Max ' + MAX_CUSTOM_THEMES + ' custom themes. Delete one first.'; saveError.style.display = 'block'; return; }
+      if (result === 'limit') { saveError.textContent = window.t('Max {n} custom themes. Delete one first.', { n: MAX_CUSTOM_THEMES }); saveError.style.display = 'block'; return; }
       save(slug, colorData, opts);
       applyColors(colorData);
       applyFontDensity(opts.font || DEFAULT_FONT, opts.density || DEFAULT_DENSITY);
@@ -1412,7 +1494,7 @@ function _clearThemeZoneHighlight() {
 }
 
 let _flashTimer = null;
-function _flashAutosaved(label = 'Auto-saved') {
+function _flashAutosaved(label = window.t('Auto-saved')) {
   let pill = document.getElementById('theme-autosaved-pill');
   if (!pill) {
     pill = document.createElement('div');
