@@ -66,7 +66,7 @@ from core.constants import (
     BASE_DIR, STATIC_DIR, SESSIONS_FILE,
     REQUEST_TIMEOUT, OPENAI_API_KEY, AUTH_FILE,
 )
-from core.database import SessionLocal, ApiToken
+from core.database import engine, SessionLocal, ApiToken
 from core.middleware import SecurityHeadersMiddleware, is_cors_preflight
 from core.auth import AuthManager, normalize_known_username
 from core.exceptions import (
@@ -279,6 +279,7 @@ if AUTH_ENABLED:
     import re as _re
     AUTH_EXEMPT_PATTERNS = [
         _re.compile(r"^/api/tasks/[^/]+/webhook/[^/]+/?$"),
+        _re.compile(r"^/api/factory/projects/\d+/(static|proxy)/.*$"),
     ]
 
     def _is_auth_exempt(path: str) -> bool:
@@ -862,6 +863,16 @@ app.include_router(setup_contacts_routes())
 from companion import setup_companion_routes
 app.include_router(setup_companion_routes())
 
+from routes.factory_routes import setup_factory_routes, factory_preview_middleware
+app.include_router(setup_factory_routes())
+# Factory preview middleware runs OUTSIDE SecurityHeadersMiddleware so it can
+# override CSP/X-Frame-Options for preview paths without modifying core code.
+app.middleware("http")(factory_preview_middleware)
+
+# Factory creates its own tables (decoupled from core/database.py's create_all)
+from services.factory_models import init_factory_tables
+init_factory_tables(engine)
+
 # ========= ROUTES (kept in app.py) =========
 
 @app.get("/")
@@ -1243,6 +1254,27 @@ async def _startup_event():
     # removes the feature.
     from src.cookbook_serve_lifecycle import cookbook_serve_lifecycle_loop
     _startup_tasks.append(asyncio.create_task(cookbook_serve_lifecycle_loop()))
+
+    # Resume any Factory projects that were mid-execution when the server
+    # stopped. Projects in "running" status have their orchestrator relaunched
+    # so pending/ready tasks continue processing.
+    async def _resume_factory_projects():
+        try:
+            from services.factory_service import FactoryService
+            from services.factory_orchestrator import launch
+            fsvc = FactoryService()
+            for fowner in ("default",):
+                for fp in fsvc.get_projects(owner=fowner):
+                    if fp.get("status") == "running":
+                        dag = fsvc.get_dag(fp["id"])
+                        if dag.get("pending_tasks", 0) > 0 or dag.get("running_tasks", 0) > 0:
+                            logger.info("[startup] Resuming factory project %s (%s)",
+                                        fp["id"], (fp.get("title") or "")[:40])
+                            launch(fp["id"], owner=fowner)
+        except Exception as e:
+            logger.warning("Factory resume on startup failed: %s", e)
+
+    _startup_tasks.append(asyncio.create_task(_resume_factory_projects()))
 
     logger.info("Application startup complete")
 
