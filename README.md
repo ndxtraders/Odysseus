@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/odysseus-browser.jpg" alt="Odysseus interface">
+  <img src="docs/odysseus-browser.png" alt="Odysseus interface">
 </p>
 
 ---
@@ -35,6 +35,45 @@ docker compose up -d --build
 ```
 
 Open `http://localhost:7000` when the containers are healthy. The first admin password is printed in `docker compose logs odysseus`.
+
+### Windows Desktop
+
+For a native desktop experience with system tray, taskbar icon, and no browser tabs, use the included `odysseus-desktop.py` harness (requires Python 3.11+ and Git for Windows).
+
+```bash
+git clone -b desktop/windows-native-harness https://github.com/whoxllm/odysseus.git
+cd odysseus
+python -m venv venv
+venv\Scripts\python.exe -m pip install -r requirements.txt
+venv\Scripts\python.exe setup.py install
+venv\Scripts\python.exe odysseus-desktop.py
+```
+
+> **Always call `venv\Scripts\python.exe` directly** rather than running `venv\Scripts\activate` and then bare `python`/`pip`. On systems with multiple Python installs (Windows Store stubs, other venvs on PATH, etc.), `activate` doesn't always win the PATH race, and bare `python` silently runs the wrong interpreter — install succeeds against one Python, then the app fails to import against another. Calling `venv\Scripts\python.exe` explicitly for every step (`-m pip install`, `setup.py install`, and the final launch) sidesteps this entirely.
+>
+> To verify you're on the right interpreter: `venv\Scripts\python.exe -c "import sys; print(sys.executable)"` should print a path inside your `odysseus\venv\` folder. If it doesn't, delete `venv\` and recreate it with `python -m venv venv`.
+
+`pip install -r requirements.txt` pulls `pywebview`, `pystray`, and `pillow` automatically — the harness needs all three.
+
+**What it does:**
+- Starts the uvicorn backend as a managed subprocess (auto-restarts on crash, up to 5 retries)
+- Opens the web UI in a native pywebview window — no browser needed
+- System tray icon (boat logo) with Start/Stop/Open/Quit controls
+- Close button minimizes to tray instead of quitting
+- Taskbar icon set to the Odysseus boat logo
+- Adds a **Start Menu** shortcut on first launch, so Odysseus is searchable/launchable like an installed app (tray → **"Add to Start Menu"** re-creates it if you move the repo)
+
+**First launch:** the web UI auto-detects there's no admin account yet and shows a "Create Admin Account" setup screen (username, password, confirm password) instead of the login form. No separate signup step needed — just fill it in and you're logged in as admin.
+
+**Resetting the account:** if you need to redo setup — testing, handing the app to someone else, or you forgot the password — use the tray menu's **"Reset Account (First-Run Setup)"** option. It deletes the stored admin credentials, restarts the backend, and reloads the window straight to the "Create Admin Account" screen. Sessions, chats, and other data are untouched.
+
+**PyInstaller packaging** (optional, builds a standalone `.exe`):
+```bash
+venv\Scripts\python.exe -m PyInstaller odysseus-desktop.spec
+```
+Output: `dist\Odysseus Desktop.exe`
+
+For local models, point Odysseus to `http://localhost:11434/v1` (Ollama) in Settings after launch.
 
 Native installs, GPU notes, Windows/macOS instructions, HTTPS, and configuration live in the [setup guide](docs/setup.md).
 
