@@ -5,20 +5,94 @@ Manages connections to MCP (Model Context Protocol) tool servers.
 Each server exposes tools that are made available to the agent loop.
 """
 
+import asyncio
 import json
 import logging
 import os
 import re
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.runtime_paths import get_app_root
 
 logger = logging.getLogger(__name__)
 
+
+def _mcp_connect_timeout_seconds() -> float:
+    try:
+        return max(0.1, float(os.getenv("ODYSSEUS_MCP_CONNECT_TIMEOUT_SECONDS", "15")))
+    except (TypeError, ValueError):
+        return 15.0
+
+
+MCP_CONNECT_TIMEOUT_SECONDS = _mcp_connect_timeout_seconds()
+_MCP_REDACTED = "[REDACTED]"
+_SENSITIVE_QUERY_KEYS = {
+    "access_token", "api_key", "apikey", "auth", "authorization", "client_secret",
+    "code", "key", "password", "refresh_token", "secret", "signature", "sig",
+    "token",
+}
+_SENSITIVE_QUERY_KEYS_NORMALIZED = {
+    re.sub(r"[^a-z0-9]", "", key.lower()) for key in _SENSITIVE_QUERY_KEYS
+}
+
+
+def sanitize_mcp_error(error: Any) -> str:
+    """Redact credentials from MCP-facing errors before status/API/log use."""
+    text = str(error) if error is not None else "Unknown error"
+    text = _redact_urls(text)
+    text = re.sub(
+        r"""(?ix)(["']?authorization["']?\s*[:=]\s*["']?)(?:(?:bearer|basic)\s+)?[^\s"',;}\]]+""",
+        rf"\1{_MCP_REDACTED}",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+",
+        rf"\1 {_MCP_REDACTED}",
+        text,
+    )
+    text = re.sub(
+        r"""(?ix)
+        \b([A-Za-z0-9_.-]*(?:api[_-]?key|token|password|passwd|pwd|secret)[A-Za-z0-9_.-]*)
+        (\s*[:=]\s*)
+        (?:
+            "([^"]*)"|'([^']*)'|([^\s,;&}\]]+)
+        )
+        """,
+        lambda m: f"{m.group(1)}{m.group(2)}{_MCP_REDACTED}",
+        text,
+    )
+    return text
+
+
+def _redact_urls(text: str) -> str:
+    def repl(match):
+        raw = match.group(0)
+        try:
+            parts = urlsplit(raw)
+            netloc = parts.netloc
+            if "@" in netloc:
+                netloc = f"{_MCP_REDACTED}@{netloc.rsplit('@', 1)[1]}"
+            query = urlencode([
+                (key, _MCP_REDACTED if _is_sensitive_query_key(key) else value)
+                for key, value in parse_qsl(parts.query, keep_blank_values=True)
+            ], doseq=True)
+            return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+        except Exception:
+            return raw
+
+    return re.sub(r"https?://[^\s\"'<>]+", repl, text)
+
+
+def _is_sensitive_query_key(key: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9]", "", key.lower())
+    return key.lower() in _SENSITIVE_QUERY_KEYS or normalized in _SENSITIVE_QUERY_KEYS_NORMALIZED
+
+
 def _format_mcp_connection_error(name: str, command: str = "", args: Optional[List[str]] = None, error: Exception = None) -> str:
     """Return a user-actionable MCP connection error message."""
     args = args or []
-    raw_error = str(error) if error else "Unknown error"
+    raw_error = sanitize_mcp_error(error)
     command_line = " ".join([command or "", *args]).strip()
     lower_command = command_line.lower()
 
@@ -158,6 +232,18 @@ class McpManager:
         url: Optional[str] = None,
     ) -> bool:
         """Connect to an MCP server via stdio, SSE, or Streamable HTTP transport."""
+        # Reusing an ID must release its prior transport stack, session, tools,
+        # and in-flight connection task before any dictionaries are replaced.
+        # Otherwise the previous process/session loses its cleanup handle.
+        if (
+            server_id in self._stacks
+            or server_id in self._sessions
+            or server_id in self._tools
+            or server_id in self._connect_tasks
+            or server_id in self._connections
+        ):
+            await self.disconnect_server(server_id)
+
         try:
             if transport == "stdio":
                 res = await self._connect_stdio(server_id, name, command, args or [], env or {})
@@ -172,13 +258,28 @@ class McpManager:
                 self._generation += 1
             return res
         except Exception as e:
-            logger.error(f"Failed to connect MCP server {name} ({server_id}): {e}")
+            safe_error = sanitize_mcp_error(e)
+            logger.error(f"Failed to connect MCP server {name} ({server_id}): {safe_error}")
             error_message = _format_mcp_connection_error(name, command or "", args or [], e)
             self._connections[server_id] = {"status": "error", "error": error_message, "name": name}
             self._generation += 1
             return False
 
     async def _connect_stdio(self, server_id: str, name: str, command: str, args: List[str], env: Dict[str, str]) -> bool:
+        """Connect to an MCP server via stdio transport."""
+        import asyncio
+        try:
+            return await asyncio.wait_for(
+                self._connect_stdio_unbounded(server_id, name, command, args, env),
+                timeout=MCP_CONNECT_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            msg = f"MCP connection timed out after {MCP_CONNECT_TIMEOUT_SECONDS:g}s"
+            logger.warning(f"Failed to connect MCP server {name} ({server_id}): {msg}")
+            self._connections[server_id] = {"status": "error", "error": msg, "name": name}
+            return False
+
+    async def _connect_stdio_unbounded(self, server_id: str, name: str, command: str, args: List[str], env: Dict[str, str]) -> bool:
         """Connect to an MCP server via stdio transport."""
         try:
             from mcp import ClientSession, StdioServerParameters
@@ -201,7 +302,7 @@ class McpManager:
 
                 # Discover tools
                 tools_result = await session.list_tools()
-            except Exception:
+            except BaseException:
                 await stack.aclose()
                 raise
             tools = []
@@ -247,6 +348,20 @@ class McpManager:
 
     async def _connect_sse(self, server_id: str, name: str, url: str) -> bool:
         """Connect to an MCP server via SSE transport."""
+        import asyncio
+        try:
+            return await asyncio.wait_for(
+                self._connect_sse_unbounded(server_id, name, url),
+                timeout=MCP_CONNECT_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            msg = f"MCP connection timed out after {MCP_CONNECT_TIMEOUT_SECONDS:g}s"
+            logger.warning(f"Failed to connect MCP server {name} ({server_id}): {msg}")
+            self._connections[server_id] = {"status": "error", "error": msg, "name": name}
+            return False
+
+    async def _connect_sse_unbounded(self, server_id: str, name: str, url: str) -> bool:
+        """Connect to an MCP server via SSE transport."""
         try:
             from mcp import ClientSession
             from mcp.client.sse import sse_client
@@ -262,7 +377,7 @@ class McpManager:
 
                 # Discover tools
                 tools_result = await session.list_tools()
-            except Exception:
+            except BaseException:
                 await stack.aclose()
                 raise
             tools = []
@@ -303,12 +418,26 @@ class McpManager:
         self._connections[server_id] = {"status": "connecting", "name": name, "transport": "http"}
         task = asyncio.create_task(self._connect_http(server_id, name, url))
         self._connect_tasks[server_id] = task
+
+        def _remove_finished_task(finished_task):
+            # A reconnect may already have installed a newer task under this
+            # ID. Only remove the task that actually completed.
+            if self._connect_tasks.get(server_id) is finished_task:
+                self._connect_tasks.pop(server_id, None)
+
+        task.add_done_callback(_remove_finished_task)
         done, _ = await asyncio.wait({task}, timeout=wait)
         if task in done:
+            # Done callbacks are scheduled by the event loop and may not have
+            # run before this coroutine resumes, so clear immediate completion
+            # synchronously as well.
+            _remove_finished_task(task)
             try:
                 return task.result()
             except Exception as e:
-                self._connections[server_id] = {"status": "error", "error": str(e), "name": name}
+                safe_error = sanitize_mcp_error(e)
+                logger.error(f"Failed to connect HTTP MCP server {name} ({server_id}): {safe_error}")
+                self._connections[server_id] = {"status": "error", "error": safe_error, "name": name}
                 return False
         # Still running → either awaiting authorization, or discovery/DCR is
         # still in flight. If _on_redirect already published needs_auth+auth_url,
@@ -340,12 +469,16 @@ class McpManager:
 
             provider = build_provider(server_id, url, on_redirect=_on_redirect)
             stack = AsyncExitStack()
-            transport = await stack.enter_async_context(streamablehttp_client(url, auth=provider))
-            read_stream, write_stream, _get_session_id = transport
-            session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
-            await session.initialize()
+            try:
+                transport = await stack.enter_async_context(streamablehttp_client(url, auth=provider))
+                read_stream, write_stream, _get_session_id = transport
+                session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
+                await session.initialize()
 
-            tools_result = await session.list_tools()
+                tools_result = await session.list_tools()
+            except BaseException:
+                await stack.aclose()
+                raise
             tools = []
             for tool in tools_result.tools:
                 tools.append({
@@ -373,8 +506,9 @@ class McpManager:
             self._connections[server_id] = {"status": "error", "error": "mcp package not installed", "name": name}
             return False
         except Exception as e:
-            logger.error(f"Failed to connect HTTP MCP server {name} ({server_id}): {e}")
-            self._connections[server_id] = {"status": "error", "error": str(e), "name": name}
+            safe_error = sanitize_mcp_error(e)
+            logger.error(f"Failed to connect HTTP MCP server {name} ({server_id}): {safe_error}")
+            self._connections[server_id] = {"status": "error", "error": safe_error, "name": name}
             return False
 
     async def disconnect_server(self, server_id: str):
@@ -384,6 +518,16 @@ class McpManager:
         task = self._connect_tasks.pop(server_id, None)
         if task is not None and not task.done():
             task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.debug(
+                    "MCP connect task ended during disconnect for %s: %s",
+                    server_id,
+                    sanitize_mcp_error(exc),
+                )
         try:
             from src.mcp_oauth import clear_auth_url
             clear_auth_url(server_id)
@@ -395,7 +539,7 @@ class McpManager:
             try:
                 await stack.aclose()
             except Exception as e:
-                logger.warning(f"Error closing MCP server {server_id}: {e}")
+                logger.warning(f"Error closing MCP server {server_id}: {sanitize_mcp_error(e)}")
 
         self._sessions.pop(server_id, None)
         self._tools.pop(server_id, None)
@@ -404,9 +548,15 @@ class McpManager:
         logger.info(f"MCP server disconnected: {server_id}")
 
     async def disconnect_all(self):
-        """Disconnect from all MCP servers."""
-        ids = list(self._sessions.keys())
-        for sid in ids:
+        """Disconnect every tracked server, including pending connections."""
+        ids = (
+            set(self._sessions)
+            | set(self._stacks)
+            | set(self._tools)
+            | set(self._connections)
+            | set(self._connect_tasks)
+        )
+        for sid in list(ids):
             await self.disconnect_server(sid)
 
     async def connect_all_enabled(self):
@@ -450,9 +600,10 @@ class McpManager:
         try:
             result = await self._do_call(session, tool_name, arguments)
         except Exception as e:
+            safe_error = sanitize_mcp_error(e)
             # Auto-reconnect for builtin servers whose subprocess may have died
             if self.is_builtin(server_id):
-                logger.warning(f"MCP call failed for {qualified_name}, attempting reconnect: {e}")
+                logger.warning(f"MCP call failed for {qualified_name}, attempting reconnect: {safe_error}")
                 reconnected = await self._reconnect_builtin(server_id)
                 if reconnected:
                     session = self._sessions.get(server_id)
@@ -460,16 +611,17 @@ class McpManager:
                         try:
                             result = await self._do_call(session, tool_name, arguments)
                         except Exception as e2:
-                            logger.error(f"MCP tool call failed after reconnect: {qualified_name}: {e2}")
-                            return {"error": str(e2), "exit_code": 1}
+                            safe_error2 = sanitize_mcp_error(e2)
+                            logger.error(f"MCP tool call failed after reconnect: {qualified_name}: {safe_error2}")
+                            return {"error": safe_error2, "exit_code": 1}
                     else:
                         return {"error": f"Reconnected but no session for {server_id}", "exit_code": 1}
                 else:
                     logger.error(f"MCP reconnect failed for {server_id}")
                     return {"error": f"MCP server crashed and reconnect failed: {server_id}", "exit_code": 1}
             else:
-                logger.error(f"MCP tool call failed: {qualified_name}: {e}")
-                return {"error": str(e), "exit_code": 1}
+                logger.error(f"MCP tool call failed: {qualified_name}: {safe_error}")
+                return {"error": safe_error, "exit_code": 1}
 
         return result
 
@@ -529,7 +681,7 @@ class McpManager:
                 logger.info(f"Reconnected builtin MCP server: {name}")
             return ok
         except Exception as e:
-            logger.error(f"Failed to reconnect builtin MCP server {name}: {e}")
+            logger.error(f"Failed to reconnect builtin MCP server {name}: {sanitize_mcp_error(e)}")
             return False
 
     def get_all_openai_schemas(self, disabled_map: Optional[Dict[str, set]] = None) -> List[Dict]:

@@ -4343,6 +4343,7 @@ async def stream_agent_loop(
             _rsid = result.get("research_session_id")
             if _rsid:
                 _anchor = f"\n\n[Open in Deep Research](#research-{_rsid})\n"
+                full_response = (full_response.rstrip() + _anchor).strip()
                 yield 'data: ' + json.dumps({"delta": _anchor}) + '\n\n'
 
             # Same pattern for notes: when manage_notes creates a note
@@ -4402,6 +4403,11 @@ async def stream_agent_loop(
                 and not result.get("error")
             ):
                 _ody_doc_tool_completed = True
+
+            # ASK_USER_BATCH_BARRIER: a prompt to the user terminates the
+            # current parsed tool batch after the prompt has been emitted.
+            if _pending_ask_user_event:
+                break
 
         # If budget was hit, stop the loop
         if budget_hit:
